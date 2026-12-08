@@ -1,10 +1,11 @@
 const crypto = require("crypto");
 
 /**
+ * Resolves after the given number of milliseconds.
  *
  * @param {Number} durationMilliSeconds
  *
- * @returns {Promise}
+ * @returns {Promise<void>}
  *
  * @see https://davidwalsh.name/waitfortime/
  */
@@ -13,59 +14,72 @@ const sleepFor = (durationMilliSeconds = 10) => {
 };
 
 /**
+ * Polls `conditionCallback` (sync or async) until it returns a truthy value, then resolves with that value.
+ * Rejects with `timeoutError` (or a default Error) when the condition is not met before the timeout.
  *
  * @param {Function} conditionCallback
  * @param {Number} pollIntervalMilliSeconds
  * @param {Number} timeoutAfterMilliSeconds
+ * @param {Error} [timeoutError] - error to reject with on timeout (replaces the old, unreachable `orThrow()`)
  *
- * @returns {Promise}
+ * @returns {Promise<*>}
  *
  * @see https://davidwalsh.name/waitfor/
  */
 const waitFor = async (
   conditionCallback,
   pollIntervalMilliSeconds = 50,
-  timeoutAfterMilliSeconds = 3000
+  timeoutAfterMilliSeconds = 3000,
+  timeoutError = new Error("Condition not met before timeout")
 ) => {
-  const startTimeMilliSeconds = Date.now();
   const timeoutThresholdMilliseconds =
-    startTimeMilliSeconds +
-    (typeof timeoutAfterMilliSeconds === "number"
+    Date.now() +
+    (typeof timeoutAfterMilliSeconds === "number" && timeoutAfterMilliSeconds > 0
       ? timeoutAfterMilliSeconds
       : 0);
 
-  let timedOut = false;
-  let error = new Error("Condition not met before timeout");
-
+  /* @NOTE: the condition is always checked at least once, even with a timeout of 0 */
   while (true) {
-    if (Date.now() >= timeoutThresholdMilliseconds) {
-      timedOut = true;
-      break;
-    }
-
-    const result = conditionCallback();
+    const result = await conditionCallback();
 
     if (result) {
       return result;
     }
 
+    if (Date.now() >= timeoutThresholdMilliseconds) {
+      throw timeoutError;
+    }
+
     await sleepFor(pollIntervalMilliSeconds);
   }
+};
 
-  if (timedOut) {
-    throw error;
+/* @INFO: `String.fromCharCode(...hugeArray)` overflows the call stack, so char codes are converted in chunks */
+const CHAR_CODE_CHUNK_SIZE = 0x2000;
+
+/**
+ * @param {ArrayLike<Number>} charCodes
+ *
+ * @returns {String}
+ */
+const charCodesToString = (charCodes) => {
+  let result = "";
+
+  for (let start = 0; start < charCodes.length; start += CHAR_CODE_CHUNK_SIZE) {
+    result += String.fromCharCode.apply(
+      null,
+      Array.prototype.slice.call(charCodes, start, start + CHAR_CODE_CHUNK_SIZE)
+    );
   }
 
-  return {
-    orThrow(newError) {
-      error = newError;
-    }
-  };
+  return result;
 };
 
 /**
+ * Packs bytes two per UTF-16 character (big-endian), e.g. to carry binary data inside JSON.
+ * @NOTE: an odd number of bytes is padded with one 0x00 byte, so `unpack()` returns that extra trailing byte.
  *
- * @param {Uint8Array} bytes
+ * @param {Uint8Array | Array<Number>} bytes
  *
  * @return {String}
  *
@@ -74,22 +88,26 @@ const waitFor = async (
 const pack = (bytes = []) => {
   const characters = [];
 
-  for (let count = 0, bytesLength = bytes.length; count < bytesLength; ) {
-    characters.push(((bytes[count++] & 0xff) << 8) | (bytes[count++] & 0xff));
+  for (let count = 0, bytesLength = bytes.length; count < bytesLength; count += 2) {
+    const highByte = bytes[count] & 0xff;
+    const lowByte = count + 1 < bytesLength ? bytes[count + 1] & 0xff : 0;
+
+    characters.push((highByte << 8) | lowByte);
   }
 
-  String.fromCharCode(...characters);
+  return charCodesToString(characters);
 };
 
 /**
+ * Reverses `pack()`.
  *
  * @param {String} utf16EncodedString
  *
- * @return {Array}
+ * @return {Array<Number>}
  *
  * @see https://stegriff.co.uk/upblog/bit-packing-binary-in-javascript-and-json/
  */
-const unpack = (utf16EncodedString) => {
+const unpack = (utf16EncodedString = "") => {
   const bytes = [];
 
   for (
@@ -100,23 +118,25 @@ const unpack = (utf16EncodedString) => {
     const character = utf16EncodedString.charCodeAt(count);
     bytes.push(character >>> 8, character & 0xff);
   }
+
   return bytes;
 };
 
 /**
+ * Turn a string to camel case
+ *
+ * @USAGE: "user-id", "user_id", "user id" -> "userId"
  *
  * @param {String} text
- * @param {String} delimeter
  *
  * @returns {String}
  */
 const camelCaseify = (text) => {
-  return text.replace(/\W+(.)/g, function(_, chr) {
-    return chr.toUpperCase();
-  });
+  return text.replace(/[\W_]+(.)/g, (_, chr) => chr.toUpperCase());
 };
 
 /**
+ * `true` for null/undefined/primitives, empty arrays, empty Maps/Sets and objects with no own enumerable keys.
  *
  * @param {*} objectValue
  *
@@ -127,289 +147,130 @@ const isEmpty = (objectValue) => {
     return true;
   }
 
-  for (const prop in objectValue) {
-    if (Object.prototype.hasOwnProperty.call(objectValue, prop)) {
-      return false;
-    }
+  if (Array.isArray(objectValue) || ArrayBuffer.isView(objectValue)) {
+    return objectValue.length === 0;
   }
 
-  return JSON.stringify(objectValue) === JSON.stringify({});
+  if (objectValue instanceof Map || objectValue instanceof Set) {
+    return objectValue.size === 0;
+  }
+
+  return Object.keys(objectValue).length === 0;
 };
 
-/**
- * @class 
- * @see https://medium.com/@vincentcorbee/utf-16-to-utf-8-in-javascript-18b4b11b6e1e
- */
-
-class StringReader {
-  constructor(source) {
-    this.position = 0;
-    this.source = source;
-  }
-
-  isInRange(position) {
-    if (position > -1 && position < this.source.length) return true;
-
-    return false;
-  }
-
-  next() {
-    if (!this.isInRange(this.position)) return null;
-
-    return this.source[this.position++].charCodeAt(0);
-  }
-
-  previous() {
-    if (!this.isInRange(this.position)) return null;
-
-    return this.source[this.position--].charCodeAt(0);
-  }
-
-  peak() {
-    const oldPosition = this.position;
-
-    const character = this.next();
-
-    this.position = oldPosition;
-
-    return character;
-  }
-
-  seek(position) {
-    if (!this.isInRange(position)) {
-      throw RangeError(`Offset: ${position} is out of range`);
-    }
-
-    this.position = position;
-
-    return this;
-  }
-
-  advance() {
-    const position = this.position + 1;
-
-    if (!this.isInRange(position)) this.position = -1;
-    else this.position++;
-
-    return this;
-  }
-
-  getPosition() {
-    return this.position;
-  }
-}
+/* @INFO: Node's built-in WHATWG encoders replace the old hand-written UTF-8 codec (StringReader, StringEncoder,
+   StringDecoder). Lone surrogates are written as U+FFFD and invalid UTF-8 bytes are read as U+FFFD. */
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder("utf-8");
 
 /**
- * @callback isLeadingSurrogate
- * @see https://medium.com/@vincentcorbee/utf-16-to-utf-8-in-javascript-18b4b11b6e1e
- */
-
-const isLeadingSurrogate = (charCode) => {
-  return charCode >= 0xd800 && charCode <= 0xdbff;
-};
-
-/**
- * @callback isTrailingSurrogate
- * @see https://medium.com/@vincentcorbee/utf-16-to-utf-8-in-javascript-18b4b11b6e1e
- */
-const isTrailingSurrogate = (charCode) => {
-  return charCode >= 0xdc00 && charCode <= 0xdfff;
-};
-
-
-/**
- * @class StringEncoder
- * @see https://medium.com/@vincentcorbee/utf-16-to-utf-8-in-javascript-18b4b11b6e1e
- */
-class StringEncoder {
-  static UTF16SurrogatePairToCodePoint(leading, trailing) {
-    return (leading - 0xd800) * 0x400 + (trailing - 0xdc00) + 0x10000;
-  }
-
-  static stringToUtf8(source) {
-    const utf8codes = [];
-
-    const stringReader = new StringReader(source);
-
-    let charCode = null;
-
-    /* eslint-disable-next-line no-cond-assign */
-    while ((charCode = stringReader.next()) !== null) {
-      /* Character takes one byte in UTF-8 (US-ASCII range) */
-      if (charCode >= 0x0000 && charCode <= 0x007f) {
-        utf8codes.push(charCode);
-
-        /* Character takes two bytes in UTF-8 */
-      } else if (charCode >= 0x0080 && charCode <= 0x07ff) {
-        let firstByte = 0xc0 | (charCode >>> 6);
-        let secondByte = 0x80 | (charCode & 0x3f);
-
-        utf8codes.push(firstByte, secondByte);
-      } else if (isLeadingSurrogate(charCode)) {
-        /* High surrogate */
-        const leading = charCode;
-
-        /* Low surrogate */
-        const trailing = stringReader.peak();
-
-        if (trailing && isTrailingSurrogate(trailing)) {
-          /* Surrogate pairs takes four bytes in UTF-8 */
-          const codePoint = StringEncoder.UTF16SurrogatePairToCodePoint(
-            leading,
-            trailing
-          );
-
-          let firstByte = 0xf0 | (codePoint >>> 18);
-          let secondByte = 0x80 | ((codePoint >>> 12) & 0x3f);
-          let thirdByte = 0x80 | ((codePoint >>> 6) & 0x3f);
-          let fourthByte = 0x80 | (codePoint & 0x3f);
-
-          utf8codes.push(firstByte, secondByte, thirdByte, fourthByte);
-
-          stringReader.advance();
-        } else {
-          /* Isolated high surrogate */
-        }
-      } else if (isTrailingSurrogate(charCode)) {
-        /* Low surrogate */
-        /* Isolated low surrogate */
-      } else if (charCode >= 0x0800 && charCode <= 0xffff) {
-        /* Character takes three bytes in UTF-8 */
-        let firstByte = 0xe0 | (charCode >>> 12);
-        let secondByte = 0x80 | ((charCode >>> 6) & 0x3f);
-        let thirdByte = 0x80 | (charCode & 0x3f);
-
-        utf8codes.push(firstByte, secondByte, thirdByte);
-      }
-    }
-
-    return new Uint8Array(utf8codes);
-  }
-}
-
-/**
- * @class StringDecoder
- * @see https://medium.com/@vincentcorbee/utf-16-to-utf-8-in-javascript-18b4b11b6e1e
- */
-
-class StringDecoder {
-  static stringFromUTF16CharCode(charCodes) {
-    return String.fromCharCode(...charCodes);
-  }
-
-  static UTF8ToString(uint8Array) {
-    const charCodes = [];
-
-    for (
-      let index = 0, length = uint8Array.byteLength;
-      index < length;
-      index++
-    ) {
-      const charCode = uint8Array[index];
-
-      /* Character takes one byte */
-      if (charCode < 0xc0) charCodes.push(charCode);
-      /* Character takes two bytes */ else if (charCode < 0xe0)
-        charCodes.push(((charCode & 0x1f) << 6) | (uint8Array[++index] & 0x3f));
-      /* Character takes three bytes */ else if (charCode < 0xef)
-        charCodes.push(
-          ((charCode & 0xf) << 12) |
-            ((uint8Array[++index] & 0x3f) << 6) |
-            (uint8Array[++index] & 0x3f)
-        );
-      /* Character takes four bytes */ else {
-        /* Character consists of high and low surrogate pair */
-        const codePoint =
-          (((charCode & 0x7) << 18) |
-            ((uint8Array[++index] & 0x3f) << 12) |
-            ((uint8Array[++index] & 0x3f) << 6) |
-            (uint8Array[++index] & 0x3f)) -
-          0x10000;
-
-        charCodes.push(
-          (codePoint >>> 10) + 0xd800,
-          (codePoint & 0x3ff) + 0xdc00
-        );
-      }
-    }
-
-    return StringDecoder.stringFromUTF16CharCode(charCodes);
-  }
-}
-
-/**
+ * UTF-8 bytes -> JavaScript (UTF-16) string
  *
  * @param {Uint8Array} bytesArray
  *
  * @returns {String}
  */
 const convertBytesArrayToBinaryString = (bytesArray) => {
-  const typedArrayUTF8 = bytesArray;
-  return StringDecoder.UTF8ToString(typedArrayUTF8);
+  return utf8Decoder.decode(bytesArray);
 };
 
 /**
+ * JavaScript (UTF-16) string -> UTF-8 bytes
  *
  * @param {String} rawBinaryString
  *
  * @returns {Uint8Array}
  */
 const convertBinaryStringToBytesArray = (rawBinaryString) => {
-  const javaScriptStringUTF16 = rawBinaryString;
-  return StringEncoder.stringToUtf8(javaScriptStringUTF16);
+  return utf8Encoder.encode(rawBinaryString);
 };
 
-const encryptionKey = crypto
-  .createHash("sha512")
-  .update("Shcxb573jbci9nbdk")
-  .digest("hex")
-  .substring(0, 32);
+/*
+ * @INFO: AES-256-OCB (authenticated encryption)
+ *   - key: 32 random bytes from the `HELPERS_ENCRYPTION_KEY` environment variable, as 64 hex characters or base64
+ *     (e.g. `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`). Never hard-code it.
+ *   - nonce: 12 fresh random bytes for every message (OCB allows 1-15 bytes; reusing one breaks OCB).
+ *   - output: base64 of [nonce (12 bytes) | auth tag (16 bytes) | ciphertext]
+ */
+const ENCRYPTION_ALGORITHM = "aes-256-ocb";
+const NONCE_LENGTH = 12;
+const AUTH_TAG_LENGTH = 16;
 
-const encryptionIV = crypto
-  .createHash("sha512")
-  .update("92hFAywb579MNmjh86")
-  .digest("hex")
-  .substring(0, 16);
+let cachedEncryptionKey = null;
 
 /**
+ * Read lazily, so importing this file never throws when the variable is not set.
  *
- * @param {String} plainData
- * @param {String} sourceEncoding
+ * @returns {Buffer}
+ */
+const getEncryptionKey = () => {
+  if (cachedEncryptionKey) {
+    return cachedEncryptionKey;
+  }
+
+  const rawKey = (process.env.HELPERS_ENCRYPTION_KEY || "").trim();
+  const key = /^[0-9a-f]{64}$/i.test(rawKey)
+    ? Buffer.from(rawKey, "hex")
+    : Buffer.from(rawKey, "base64");
+
+  if (key.length !== 32) {
+    throw new Error(
+      "HELPERS_ENCRYPTION_KEY must be 32 random bytes, written as 64 hex characters or base64"
+    );
+  }
+
+  cachedEncryptionKey = key;
+  return key;
+};
+
+/**
+ * @param {String | Buffer} plainData
+ * @param {String} sourceEncoding - encoding of `plainData` when it is a string
+ * @param {Buffer} [key] - 32-byte key; defaults to the `HELPERS_ENCRYPTION_KEY` key
+ *
+ * @returns {String} base64
+ */
+const encryptData = (plainData, sourceEncoding = "utf8", key = getEncryptionKey()) => {
+  const nonce = crypto.randomBytes(NONCE_LENGTH);
+  const cipher = crypto.createCipheriv(ENCRYPTION_ALGORITHM, key, nonce, {
+    authTagLength: AUTH_TAG_LENGTH
+  });
+  const plainBuffer = Buffer.isBuffer(plainData)
+    ? plainData
+    : Buffer.from(String(plainData), sourceEncoding);
+  const cipherText = Buffer.concat([cipher.update(plainBuffer), cipher.final()]);
+
+  return Buffer.concat([nonce, cipher.getAuthTag(), cipherText]).toString("base64");
+};
+
+/**
+ * Throws if the data was tampered with, encrypted with another key or is not in `encryptData()`'s format.
+ *
+ * @param {Buffer | String} encryptedData - base64 string, or the raw bytes it decodes to
+ * @param {String} outputEncoding - encoding of the returned string
+ * @param {Buffer} [key] - 32-byte key; defaults to the `HELPERS_ENCRYPTION_KEY` key
  *
  * @returns {String}
  */
-const encryptData = (plainData, sourceEncoding = "utf8") => {
-  const cipherIV = crypto.createCipheriv(
-    "aes-256-ocb",
-    encryptionKey,
-    encryptionIV
-  );
-  return Buffer.from(
-    cipherIV.update(plainData, sourceEncoding, "hex") + cipherIV.final("hex")
-  ).toString("base64");
-};
+const decryptData = (encryptedData, outputEncoding = "utf8", key = getEncryptionKey()) => {
+  const buffer = Buffer.isBuffer(encryptedData)
+    ? encryptedData
+    : Buffer.from(String(encryptedData), "base64");
 
-/**
- *
- * @param {Buffer | String} encryptedData
- * @param {String} sourceEncoding
- *
- * @returns {String}
- */
-const decryptData = (encryptedData, sourceEncoding = "utf8") => {
-  const buffer =
-    encryptedData instanceof Buffer && encryptedData.isEncoding("base64")
-      ? encryptedData
-      : Buffer.from(encryptedData, "base64");
-  const decipherIV = crypto.createDecipheriv(
-    "aes-256-ocb",
-    encryptionKey,
-    encryptionIV
-  );
-  return (
-    decipherIV.update(buffer.toString(sourceEncoding), "hex", sourceEncoding) +
-    decipherIV.final(sourceEncoding)
-  );
+  if (buffer.length < NONCE_LENGTH + AUTH_TAG_LENGTH) {
+    throw new Error("Encrypted data is too short");
+  }
+
+  const nonce = buffer.subarray(0, NONCE_LENGTH);
+  const authTag = buffer.subarray(NONCE_LENGTH, NONCE_LENGTH + AUTH_TAG_LENGTH);
+  const cipherText = buffer.subarray(NONCE_LENGTH + AUTH_TAG_LENGTH);
+
+  const decipher = crypto.createDecipheriv(ENCRYPTION_ALGORITHM, key, nonce, {
+    authTagLength: AUTH_TAG_LENGTH
+  });
+  decipher.setAuthTag(authTag);
+
+  return Buffer.concat([decipher.update(cipherText), decipher.final()]).toString(outputEncoding);
 };
 
 /*
@@ -427,29 +288,38 @@ const decryptData = (encryptedData, sourceEncoding = "utf8") => {
  *  any other implementation, but it should offer better performance for JavaScript-only
  *  applications.
  *
- *  See http://github.com/whitequark/murmurhash3-js for future updates to this file.
+ *  @NOTE: `hashBytes` now takes a byte array (e.g. the UTF-8 bytes of a string) instead of a string, so no
+ *  part of a non-ASCII character is dropped. For ASCII strings the result is unchanged.
+ *
+ *  @CHECK: http://github.com/whitequark/murmurhash3-js for future updates to this file.
  */
 
 const MurmurHash3 = {
   mul32: function (m, n) {
-    var nlo = n & 0xffff;
-    var nhi = n - nlo;
+    const nlo = n & 0xffff;
+    const nhi = n - nlo;
     return (((nhi * m) | 0) + ((nlo * m) | 0)) | 0;
   },
 
+  /**
+   * @param {Uint8Array | Array<Number>} data
+   * @param {Number} len
+   * @param {Number} seed
+   */
   hashBytes: function (data, len, seed) {
-    var c1 = 0xcc9e2d51;
-    var c2 = 0x1b873593;
+    const c1 = 0xcc9e2d51;
+    const c2 = 0x1b873593;
 
-    var h1 = seed;
-    var roundedEnd = len & ~0x3;
+    let h1 = seed;
+    let k1 = 0;
+    const roundedEnd = len & ~0x3;
 
-    for (var i = 0; i < roundedEnd; i += 4) {
-      var k1 =
-        (data.charCodeAt(i) & 0xff) |
-        ((data.charCodeAt(i + 1) & 0xff) << 8) |
-        ((data.charCodeAt(i + 2) & 0xff) << 16) |
-        ((data.charCodeAt(i + 3) & 0xff) << 24);
+    for (let i = 0; i < roundedEnd; i += 4) {
+      k1 =
+        (data[i] & 0xff) |
+        ((data[i + 1] & 0xff) << 8) |
+        ((data[i + 2] & 0xff) << 16) |
+        ((data[i + 3] & 0xff) << 24);
 
       k1 = this.mul32(k1, c1);
       k1 = ((k1 & 0x1ffff) << 15) | (k1 >>> 17); // ROTL32(k1,15);
@@ -464,13 +334,13 @@ const MurmurHash3 = {
 
     switch (len % 4) {
       case 3:
-        k1 = (data.charCodeAt(roundedEnd + 2) & 0xff) << 16;
+        k1 = (data[roundedEnd + 2] & 0xff) << 16;
       // fallthrough
       case 2:
-        k1 |= (data.charCodeAt(roundedEnd + 1) & 0xff) << 8;
+        k1 |= (data[roundedEnd + 1] & 0xff) << 8;
       // fallthrough
       case 1:
-        k1 |= data.charCodeAt(roundedEnd) & 0xff;
+        k1 |= data[roundedEnd] & 0xff;
         k1 = this.mul32(k1, c1);
         k1 = ((k1 & 0x1ffff) << 15) | (k1 >>> 17); // ROTL32(k1,15);
         k1 = this.mul32(k1, c2);
@@ -493,15 +363,21 @@ const MurmurHash3 = {
     return h1;
   },
 
+  /**
+   * @param {String} data
+   * @param {Number} len
+   * @param {Number} seed
+   */
   hashString: function (data, len, seed) {
-    var c1 = 0xcc9e2d51;
-    var c2 = 0x1b873593;
+    const c1 = 0xcc9e2d51;
+    const c2 = 0x1b873593;
 
-    var h1 = seed;
-    var roundedEnd = len & ~0x1;
+    let h1 = seed;
+    let k1 = 0;
+    const roundedEnd = len & ~0x1;
 
-    for (var i = 0; i < roundedEnd; i += 2) {
-      var k1 = data.charCodeAt(i) | (data.charCodeAt(i + 1) << 16);
+    for (let i = 0; i < roundedEnd; i += 2) {
+      k1 = data.charCodeAt(i) | (data.charCodeAt(i + 1) << 16);
 
       k1 = this.mul32(k1, c1);
       k1 = ((k1 & 0x1ffff) << 15) | (k1 >>> 17); // ROTL32(k1,15);
@@ -535,15 +411,19 @@ const MurmurHash3 = {
 };
 
 /**
+ * MurmurHash3 (32-bit, seed 150) of the string's UTF-8 bytes, as hex.
+ * (The old `% 262144263494052048758001` was dropped: that number is beyond exact JavaScript precision and never
+ * changed a 32-bit value.)
  *
  * @param {String} data
  *
  * @returns {String}
  */
 const murmurHash = (data) => {
-  const hash = MurmurHash3.hashBytes(data, data.length, 150);
+  const bytes = utf8Encoder.encode(String(data));
+  const hash = MurmurHash3.hashBytes(bytes, bytes.length, 150);
 
-  return Number(Math.abs(hash) % 262144263494052048758001).toString(16);
+  return Math.abs(hash).toString(16);
 };
 
 module.exports = {
