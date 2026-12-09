@@ -16,8 +16,8 @@ class UserDataRepository extends DatabaseTableRepository {
     return this.Database(this.table);
   }
 
-  async fetchAllUsers (columnsToFetch = ['*']) {
-    return await this.fetchAll(columnsToFetch)
+  async fetchAllUsers (columnsToFetch = ['*'], whereClausesCallback = undefined) {
+    return await this.fetchAll(columnsToFetch, whereClausesCallback)
   }
 }
 
